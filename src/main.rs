@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod data;
+mod dispatch;
 mod hotkeys;
 mod icons;
 mod sender;
@@ -16,6 +17,7 @@ fn main() -> eframe::Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(APP_TITLE)
             .with_icon(icon)
+            .with_transparent(true)
             .with_inner_size([1200.0, 800.0])
             .with_min_inner_size([1000.0, 650.0]),
         ..Default::default()

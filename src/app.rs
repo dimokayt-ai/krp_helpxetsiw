@@ -2,17 +2,19 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, Button, Color32, Context, CornerRadius, Frame, Image, Layout, Margin, Rangef,
-    RichText, ScrollArea, Sense, Shadow, Stroke, TextEdit, Ui, Vec2, Window, pos2,
+    self, Align2, Button, Color32, Context, CornerRadius, Frame, Image, Layout, Margin, Pos2,
+    Rangef, RichText, ScrollArea, Sense, Shadow, Stroke, TextEdit, Ui, Vec2, Window,
 };
 
-use crate::config::{self, PhraseData};
+use crate::config::{self, PhraseData, Row};
 use crate::data::{self, APP_NAME, APP_VERSION, APP_TITLE, FACTIONS};
-use crate::hotkeys::{self, Combo};
+use crate::dispatch::{self, DispatchState, Event};
+use crate::hotkeys;
 use crate::icons::{self, IconSet};
 use crate::sender;
 
@@ -61,12 +63,11 @@ pub struct KrpApp {
     status: String,
     accent: Color32,
     splash: Option<Instant>,
-    hotkey_rx: Receiver<Combo>,
     send_tx: Sender<String>,
-    sent_rx: Receiver<()>,
-    hotkey_map: HashMap<Combo, (usize, usize)>,
-    overlay_pos: Option<Vec2>,
-    icons: IconSet,
+    shared: Arc<Mutex<DispatchState>>,
+    overlay_pos: Arc<Mutex<Pos2>>,
+    overlay_meta: Arc<BTreeMap<String, Vec<Row>>>,
+    icons: Arc<IconSet>,
 }
 
 impl KrpApp {
@@ -78,20 +79,40 @@ impl KrpApp {
         visuals.widgets.active.bg_fill = mix(CARD, Color32::WHITE, 0.12);
         visuals.selection.bg_fill = FACTIONS[0].accent;
         cc.egui_ctx.set_visuals(visuals);
-        let icons = icons::load_all(&cc.egui_ctx);
+        let icons = Arc::new(icons::load_all(&cc.egui_ctx));
 
         let path = config::config_path();
         let data = config::load(&path);
-        let texts = data.sections.iter()
+        let texts: BTreeMap<String, Vec<String>> = data.sections.iter()
             .map(|(key, rows)| (key.clone(), rows.iter().map(|r| r[2].clone()).collect()))
             .collect();
-        let profiles = FACTIONS.iter()
+        let profiles: Vec<[String; 2]> = FACTIONS.iter()
             .map(|f| data.profiles.get(f.id).cloned().unwrap_or_else(||
                 [f.rank_default.to_owned(), f.name_default.to_owned()]))
             .collect();
-        let (hotkey_tx, hotkey_rx) = std::sync::mpsc::channel();
-        hotkeys::spawn(hotkey_tx);
+        let overlay_meta = Arc::new(data.sections.clone());
+        // Один канал событий: хоткеи из rdev и подтверждения отправки.
+        // Диспетчер живёт в своём потоке и не зависит от отрисовки окна.
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        hotkeys::spawn(event_tx.clone());
         let (send_tx, sent_rx) = sender::spawn();
+        let ack_tx = event_tx.clone();
+        std::thread::spawn(move || {
+            while let Ok(()) = sent_rx.recv() {
+                let _ = ack_tx.send(Event::Sent);
+            }
+        });
+
+        let mut state = DispatchState::default();
+        state.current = 0;
+        state.texts = texts.clone();
+        state.profiles = profiles.clone();
+        state.megaphones = data.megaphones.clone();
+        state.show_hints = true;
+        state.overlay_alpha = 0.75;
+        let shared = Arc::new(Mutex::new(state));
+        dispatch::spawn(shared.clone(), event_rx, send_tx.clone());
+
         let mut app = Self {
             data, path, texts, profiles,
             current: 0,
@@ -104,9 +125,9 @@ impl KrpApp {
             status: String::new(),
             accent: FACTIONS[0].accent,
             splash: Some(Instant::now()),
-            hotkey_rx, send_tx, sent_rx,
-            hotkey_map: HashMap::new(),
-            overlay_pos: None,
+            send_tx, shared,
+            overlay_pos: Arc::new(Mutex::new(Pos2::new(12.0, 12.0))),
+            overlay_meta,
             icons,
         };
         app.rebuild_hotkeys();
@@ -122,15 +143,19 @@ impl KrpApp {
     }
 
     fn rebuild_hotkeys(&mut self) {
-        self.hotkey_map.clear();
+        let mut map = HashMap::new();
         for (si, key) in self.faction().sections.iter().enumerate() {
             if let Some(rows) = self.data.sections.get(*key) {
                 for (ri, row) in rows.iter().enumerate() {
                     if let Some(combo) = hotkeys::parse(&row[1]) {
-                        self.hotkey_map.insert(combo, (si, ri));
+                        map.insert(combo, (si, ri));
                     }
                 }
             }
+        }
+        if let Ok(mut state) = self.shared.lock() {
+            state.current = self.current;
+            state.hotkey_map = map;
         }
     }
 
@@ -146,6 +171,12 @@ impl KrpApp {
             self.data.profiles.insert(f.id.to_owned(), pair.clone());
         }
         let _ = config::save(&self.data, &self.path);
+        if let Ok(mut state) = self.shared.lock() {
+            state.current = self.current;
+            state.texts = self.texts.clone();
+            state.profiles = self.profiles.clone();
+            state.show_hints = self.show_hints;
+        }
     }
 
     fn dispatch_text(&mut self, raw: &str) {
@@ -180,22 +211,12 @@ impl KrpApp {
         self.refresh_status();
     }
 
-    fn handle_hotkeys(&mut self) {
-        while let Ok(combo) = self.hotkey_rx.try_recv() {
-            if hotkeys::is_ctrl_hints(combo) {
-                self.show_hints = !self.show_hints;
-            } else if hotkeys::is_ctrl_megaphone(combo) {
-                if let Some(key) = self.faction().megaphone {
-                    if let Some(text) = self.data.megaphones.get(key).cloned() {
-                        self.dispatch_text(&text);
-                    }
-                }
-            } else if let Some(&(si, ri)) = self.hotkey_map.get(&combo) {
-                self.dispatch_row(si, ri);
-            }
-        }
-        while self.sent_rx.try_recv().is_ok() {
-            self.sent_count += 1;
+    /// Диспетчер обновляет счётчик и видимость подсказок в своём потоке;
+    /// здесь только подтягиваем значения для отрисовки.
+    fn sync_from_dispatcher(&mut self) {
+        if let Ok(state) = self.shared.lock() {
+            self.show_hints = state.show_hints;
+            self.sent_count = state.sent_count;
         }
     }
 
@@ -294,7 +315,13 @@ impl KrpApp {
                                 .show_value(false));
                             let eye = self.img("eye", Vec2::splat(15.0), self.accent);
                             ui.add(eye);
+                            let before = self.show_hints;
                             ui.toggle_value(&mut self.show_hints, "Подсказки");
+                            if before != self.show_hints {
+                                if let Ok(mut state) = self.shared.lock() {
+                                    state.show_hints = self.show_hints;
+                                }
+                            }
                         });
                     });
                 });
@@ -378,76 +405,104 @@ impl KrpApp {
             });
     }
 
-    fn overlay(&mut self, ctx: &Context) {
-        let screen = ctx.viewport_rect();
-        let pos = *self.overlay_pos.get_or_insert(Vec2::new(12.0, screen.max.y - 470.0));
-        let accent = self.accent;
-        let alpha = self.overlay_alpha;
-        let count = self.sent_count;
-        let keys: Vec<&'static str> = self.faction().sections.to_vec();
-        let rows: Vec<Vec<(String, String)>> = keys.iter().map(|key|
-            self.data.sections.get(*key).map(|rs| rs.iter()
-                .map(|r| (r[0].clone(), r[1].clone())).collect()).unwrap_or_default()
-        ).collect();
-        let section_titles: Vec<&str> = keys.iter().map(|k|
-            data::section(k).map(|s| s.tab).unwrap_or(*k)).collect();
-        let section_groups: Vec<&str> = keys.iter().map(|k|
-            data::section(k).map(|s| s.group).unwrap_or("")).collect();
-        let drag_icon = self.img("drag", Vec2::splat(14.0), MUTED);
-        let megaphone_icon = self.img("megaphone", Vec2::splat(14.0), accent);
-        let has_megaphone = self.faction().megaphone.is_some();
+    /// Отдельное нативное окно-оверлей: не ограничено размерами главного окна,
+    /// всегда поверх других (включая полноэкранные приложения) и двигается свободно.
+    fn overlay_viewport(&mut self, ctx: &Context) {
+        if !self.show_hints { return; }
+        let id = egui::ViewportId::from_hash_of("krp_hints");
+        let shared = self.shared.clone();
+        let icons = self.icons.clone();
+        let meta = self.overlay_meta.clone();
+        let pos = self.overlay_pos.clone();
+        let current = *pos.lock().unwrap();
 
-        let mut open = true;
-        Window::new("overlay")
-            .open(&mut open)
-            .title_bar(false)
-            .resizable(false)
-            .collapsible(false)
-            .movable(true)
-            .drag_area(egui::WindowDrag::Anywhere)
-            .fixed_pos(pos2(pos.x, pos.y))
-            .fade_out(false)
-            .frame(Frame::NONE)
-            .show(ctx, |ui| {
-                ui.set_opacity(alpha);
-                ui.add(drag_icon);
-                let drag = ui.add(
-                    egui::Label::new(RichText::new("Быстрые фразы").size(12.0).strong().color(TEXT))
-                        .sense(Sense::drag())
-                );
-                if drag.dragged() {
-                    *self.overlay_pos.get_or_insert(pos) += drag.drag_delta();
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Подсказки")
+            .with_inner_size([340.0, 470.0])
+            .with_position(current)
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_taskbar(false);
+
+        ctx.show_viewport_deferred(id, builder, move |ui, class| {
+            if class == egui::ViewportClass::EmbeddedWindow {
+                ui.label("Оверлей доступен только в отдельном окне");
+                return;
+            }
+            if ui.input(|i| i.viewport().close_requested()) {
+                if let Ok(mut state) = shared.lock() { state.show_hints = false; }
+            }
+            let handle = ui.allocate_response(
+                Vec2::new(ui.available_width(), 24.0), Sense::drag(),
+            );
+            if handle.dragged() {
+                let delta = handle.drag_delta();
+                if let Ok(mut guard) = pos.lock() {
+                    *guard += delta;
+                    let new_pos = *guard;
+                    ui.ctx().send_viewport_cmd_to(id, egui::ViewportCommand::OuterPosition(new_pos));
                 }
-                ui.label(RichText::new("Ctrl+` — скрыть · перетащите за заголовок")
-                    .size(9.0).color(MUTED));
+            }
+            Self::draw_hint_ui(ui, &shared, &icons, &meta);
+        });
+    }
 
-                card_frame().show(ui, |ui| {
-                    ui.set_max_width(330.0);
-                    ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
-                        for (idx, _) in keys.iter().enumerate() {
-                            ui.label(RichText::new(format!("{}  ·  {}",
-                                section_titles[idx].to_uppercase(), section_groups[idx]))
-                                .size(9.5).strong().color(accent));
-                            for (label, hotkey) in &rows[idx] {
+    fn draw_hint_ui(
+        ui: &mut Ui,
+        shared: &Arc<Mutex<DispatchState>>,
+        icons: &IconSet,
+        meta: &BTreeMap<String, Vec<Row>>,
+    ) {
+        let Ok(state) = shared.lock() else { return; };
+        let faction = &FACTIONS[state.current];
+        let accent = faction.accent;
+        let count = state.sent_count;
+        let alpha = (state.overlay_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+
+        card_frame()
+            .fill(Color32::from_rgba_premultiplied(36, 36, 39, alpha))
+            .show(ui, |ui| {
+                ui.set_max_width(320.0);
+                ui.horizontal(|ui| {
+                    let drag = Image::from_texture(&icons["drag"])
+                        .fit_to_exact_size(Vec2::splat(14.0)).tint(MUTED);
+                    ui.add(drag);
+                    ui.label(RichText::new("Быстрые фразы").size(12.0).strong().color(TEXT));
+                });
+                ui.label(RichText::new("Ctrl+` — скрыть · перетащите")
+                    .size(9.0).color(MUTED));
+                ui.separator();
+                ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    for key in faction.sections {
+                        let Some(section) = data::section(key) else { continue; };
+                        ui.label(RichText::new(format!("{}  ·  {}",
+                            section.tab.to_uppercase(), section.group))
+                            .size(9.5).strong().color(accent));
+                        if let Some(rows) = meta.get(*key) {
+                            for row in rows {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(data::pretty_key(hotkey))
+                                    ui.label(RichText::new(data::pretty_key(&row[1]))
                                         .monospace().size(9.0).color(MUTED));
-                                    ui.label(RichText::new(label).size(9.5).color(TEXT));
+                                    ui.label(RichText::new(&row[0]).size(9.5).color(TEXT));
                                 });
                             }
-                            ui.add_space(5.0);
                         }
-                    });
-                    if has_megaphone {
-                        ui.horizontal(|ui| {
-                            ui.add(megaphone_icon);
-                            ui.label(RichText::new("МЕГАФОН: Ctrl+;").size(10.0).strong().color(accent));
-                        });
+                        ui.add_space(5.0);
                     }
-                    ui.separator();
-                    ui.label(RichText::new(format!("СЧЁТЧИК: {}", count))
-                        .size(10.0).strong().color(accent));
                 });
+                if faction.megaphone.is_some() {
+                    ui.horizontal(|ui| {
+                        let mega = Image::from_texture(&icons["megaphone"])
+                            .fit_to_exact_size(Vec2::splat(14.0)).tint(accent);
+                        ui.add(mega);
+                        ui.label(RichText::new("МЕГАФОН: Ctrl+;").size(10.0).strong().color(accent));
+                    });
+                }
+                ui.separator();
+                ui.label(RichText::new(format!("СЧЁТЧИК: {}", count))
+                    .size(10.0).strong().color(accent));
             });
     }
 
@@ -535,7 +590,7 @@ impl KrpApp {
 impl eframe::App for KrpApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.handle_hotkeys();
+        self.sync_from_dispatcher();
 
         // Плавный, критически демпфированный переход акцента между фракциями.
         let dt = ctx.input(|i| i.stable_dt);
@@ -548,9 +603,21 @@ impl eframe::App for KrpApp {
         self.sidebar(ui);
         self.main_panel(ui);
 
-        if self.show_hints { self.overlay(&ctx); }
+        self.overlay_viewport(&ctx);
         if self.show_articles { self.articles(&ctx); }
         self.splash(&ctx);
+
+        // Публикуем актуальные тексты/профили, чтобы хоткеи работали с последними правками.
+        if let Ok(mut state) = self.shared.lock() {
+            state.texts = self.texts.clone();
+            state.profiles = self.profiles.clone();
+            state.current = self.current;
+            state.overlay_alpha = self.overlay_alpha;
+        }
+    }
+
+    fn clear_color(&self, _visuals: &eframe::egui::Visuals) -> [f32; 4] {
+        eframe::egui::Color32::TRANSPARENT.to_normalized_gamma_f32()
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

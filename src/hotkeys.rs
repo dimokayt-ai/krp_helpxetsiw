@@ -5,6 +5,8 @@ use std::thread;
 
 use rdev::{EventType, Key};
 
+use crate::dispatch::Event;
+
 pub const MOD_CTRL: u8 = 1;
 pub const MOD_ALT: u8 = 2;
 pub const MOD_SHIFT: u8 = 4;
@@ -57,9 +59,9 @@ pub fn parse(hotkey: &str) -> Option<Combo> {
     Some(Combo { mods, key })
 }
 
-/// Запускает поток-слушатель. Возвращает None при ошибке установки хука.
-pub fn spawn(tx: mpsc::Sender<Combo>) -> Option<thread::JoinHandle<()>> {
-    let handle = thread::spawn(move || {
+/// Запускает поток-слушатель, работающий независимо от состояния окна.
+pub fn spawn(tx: mpsc::Sender<Event>) {
+    thread::spawn(move || {
         let mut mods = 0u8;
         let callback = move |event: rdev::Event| {
             match event.event_type {
@@ -70,7 +72,7 @@ pub fn spawn(tx: mpsc::Sender<Combo>) -> Option<thread::JoinHandle<()>> {
                         Key::ShiftLeft | Key::ShiftRight => { mods |= MOD_SHIFT; return; }
                         _ => {}
                     }
-                    let _ = tx.send(Combo { mods, key });
+                    let _ = tx.send(Event::Combo(Combo { mods, key }));
                 }
                 EventType::KeyRelease(key) => {
                     match key {
@@ -87,7 +89,6 @@ pub fn spawn(tx: mpsc::Sender<Combo>) -> Option<thread::JoinHandle<()>> {
             eprintln!("[krp_helpxetsiw] не удалось установить глобальный хук: {err:?}");
         }
     });
-    Some(handle)
 }
 
 pub fn is_ctrl_hints(c: Combo) -> bool {
