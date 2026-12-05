@@ -6,25 +6,26 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, Button, Color32, Context, CornerRadius, Frame, Layout, Margin, Rangef, RichText,
-    ScrollArea, Sense, Shadow, Stroke, TextEdit, Ui, Vec2, Window, pos2,
+    self, Align2, Button, Color32, Context, CornerRadius, Frame, Image, Layout, Margin, Rangef,
+    RichText, ScrollArea, Sense, Shadow, Stroke, TextEdit, Ui, Vec2, Window, pos2,
 };
 
 use crate::config::{self, PhraseData};
 use crate::data::{self, APP_NAME, APP_VERSION, APP_TITLE, FACTIONS};
 use crate::hotkeys::{self, Combo};
+use crate::icons::{self, IconSet};
 use crate::sender;
 
-const BG: Color32 = Color32::from_rgb(245, 245, 247);
-const SIDEBAR: Color32 = Color32::from_rgb(250, 250, 252);
-const CARD: Color32 = Color32::from_rgb(255, 255, 255);
-const TEXT: Color32 = Color32::from_rgb(28, 28, 30);
-const MUTED: Color32 = Color32::from_rgb(118, 118, 124);
-const SEPARATOR: Color32 = Color32::from_rgb(224, 224, 229);
+const BG: Color32 = Color32::from_rgb(30, 30, 32);
+const SIDEBAR: Color32 = Color32::from_rgb(38, 38, 41);
+const CARD: Color32 = Color32::from_rgb(44, 44, 47);
+const TEXT: Color32 = Color32::from_rgb(245, 245, 247);
+const MUTED: Color32 = Color32::from_rgb(152, 152, 158);
+const SEPARATOR: Color32 = Color32::from_rgb(66, 66, 70);
 const SPLASH_SECONDS: f32 = 2.4;
 
 fn soft_shadow() -> Shadow {
-    Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(18) }
+    Shadow { offset: [0, 3], blur: 14, spread: 0, color: Color32::from_black_alpha(90) }
 }
 
 fn card_frame() -> Frame {
@@ -42,7 +43,7 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 fn tint(accent: Color32) -> Color32 {
-    mix(accent, CARD, 0.88)
+    mix(accent, CARD, 0.78)
 }
 
 pub struct KrpApp {
@@ -65,10 +66,20 @@ pub struct KrpApp {
     sent_rx: Receiver<()>,
     hotkey_map: HashMap<Combo, (usize, usize)>,
     overlay_pos: Option<Vec2>,
+    icons: IconSet,
 }
 
 impl KrpApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut visuals = eframe::egui::Visuals::dark();
+        visuals.widgets.noninteractive.bg_fill = CARD;
+        visuals.widgets.inactive.bg_fill = CARD;
+        visuals.widgets.hovered.bg_fill = mix(CARD, Color32::WHITE, 0.08);
+        visuals.widgets.active.bg_fill = mix(CARD, Color32::WHITE, 0.12);
+        visuals.selection.bg_fill = FACTIONS[0].accent;
+        cc.egui_ctx.set_visuals(visuals);
+        let icons = icons::load_all(&cc.egui_ctx);
+
         let path = config::config_path();
         let data = config::load(&path);
         let texts = data.sections.iter()
@@ -96,6 +107,7 @@ impl KrpApp {
             hotkey_rx, send_tx, sent_rx,
             hotkey_map: HashMap::new(),
             overlay_pos: None,
+            icons,
         };
         app.rebuild_hotkeys();
         app.refresh_status();
@@ -103,6 +115,11 @@ impl KrpApp {
     }
 
     fn faction(&self) -> &'static data::Faction { &FACTIONS[self.current] }
+
+    fn img(&self, key: &str, size: Vec2, tint: Color32) -> Image<'static> {
+        let texture = self.icons.get(key).unwrap_or_else(|| panic!("иконка {key} не загружена"));
+        Image::from_texture(texture).fit_to_exact_size(size).tint(tint)
+    }
 
     fn rebuild_hotkeys(&mut self) {
         self.hotkey_map.clear();
@@ -190,7 +207,9 @@ impl KrpApp {
             .frame(Frame::new().fill(SIDEBAR).inner_margin(Margin::symmetric(14, 18)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("●").size(16.0).color(self.accent));
+                    let logo = self.img("app", Vec2::splat(30.0), Color32::WHITE)
+                        .corner_radius(CornerRadius::same(8));
+                    ui.add(logo);
                     ui.vertical(|ui| {
                         ui.label(RichText::new(APP_NAME).strong().size(15.0).color(TEXT));
                         ui.label(RichText::new("RP helper").size(10.5).color(MUTED));
@@ -204,10 +223,10 @@ impl KrpApp {
                     let selected = idx == self.current;
                     let fill = if selected { self.accent } else { Color32::TRANSPARENT };
                     let text_color = if selected { Color32::WHITE } else { TEXT };
-                    let btn = Button::new(
-                        RichText::new(format!("{}   {}", if selected { "●" } else { "○" }, f.title))
-                            .size(13.5)
-                            .color(text_color)
+                    let icon_tint = if selected { Color32::WHITE } else { self.accent };
+                    let btn = Button::image_and_text(
+                        self.img(f.id, Vec2::splat(18.0), icon_tint),
+                        RichText::new(f.title).size(13.5).color(text_color),
                     ).fill(fill).min_size(Vec2::new(190.0, 36.0));
                     if ui.add(btn).clicked() { self.switch_faction(idx); }
                     ui.add_space(3.0);
@@ -238,14 +257,21 @@ impl KrpApp {
             .show(ui, |ui| {
                 // ── Заголовок ──────────────────────────────────────────────
                 ui.horizontal(|ui| {
+                    let header_logo = self.img("app", Vec2::splat(36.0), Color32::WHITE)
+                        .corner_radius(CornerRadius::same(9));
+                    ui.add(header_logo);
+                    ui.add_space(10.0);
                     ui.vertical(|ui| {
                         ui.label(RichText::new(APP_TITLE).size(23.0).strong().color(TEXT));
                         ui.label(RichText::new(format!("{} · {}", self.faction().title, self.faction().subtitle))
                             .size(12.0).color(MUTED));
                     });
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = Button::new(RichText::new("Шпаргалка").size(12.5).strong().color(Color32::WHITE))
-                            .fill(self.accent).corner_radius(CornerRadius::same(9));
+                        let btn = Button::image_and_text(
+                            self.img("book", Vec2::splat(16.0), Color32::WHITE),
+                            RichText::new("Шпаргалка").size(12.5).strong().color(Color32::WHITE),
+                        ).fill(self.accent).corner_radius(CornerRadius::same(9))
+                            .image_tint_follows_text_color(true);
                         if ui.add(btn).clicked() { self.show_articles = true; }
                     });
                 });
@@ -266,6 +292,8 @@ impl KrpApp {
                                 .size(11.0).color(MUTED));
                             ui.add_sized([180.0, 20.0], egui::Slider::new(&mut self.overlay_alpha, 0.3..=1.0)
                                 .show_value(false));
+                            let eye = self.img("eye", Vec2::splat(15.0), self.accent);
+                            ui.add(eye);
                             ui.toggle_value(&mut self.show_hints, "Подсказки");
                         });
                     });
@@ -319,9 +347,13 @@ impl KrpApp {
                                             TextEdit::singleline(&mut texts[i]).id_salt((section_key, i)));
                                     });
                                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let btn = Button::new(
-                                            RichText::new("Отправить").size(12.0).strong().color(Color32::WHITE)
-                                        ).fill(accent).corner_radius(CornerRadius::same(8));
+                                        let btn = Button::image_and_text(
+                                            Image::from_texture(&self.icons["send"])
+                                                .fit_to_exact_size(Vec2::splat(14.0))
+                                                .tint(Color32::WHITE),
+                                            RichText::new("Отправить").size(12.0).strong().color(Color32::WHITE),
+                                        ).fill(accent).corner_radius(CornerRadius::same(8))
+                                            .image_tint_follows_text_color(true);
                                         if ui.add(btn).clicked() { pending_send = Some((section_idx, i)); }
                                     });
                                 });
@@ -361,6 +393,9 @@ impl KrpApp {
             data::section(k).map(|s| s.tab).unwrap_or(*k)).collect();
         let section_groups: Vec<&str> = keys.iter().map(|k|
             data::section(k).map(|s| s.group).unwrap_or("")).collect();
+        let drag_icon = self.img("drag", Vec2::splat(14.0), MUTED);
+        let megaphone_icon = self.img("megaphone", Vec2::splat(14.0), accent);
+        let has_megaphone = self.faction().megaphone.is_some();
 
         let mut open = true;
         Window::new("overlay")
@@ -375,8 +410,9 @@ impl KrpApp {
             .frame(Frame::NONE)
             .show(ctx, |ui| {
                 ui.set_opacity(alpha);
+                ui.add(drag_icon);
                 let drag = ui.add(
-                    egui::Label::new(RichText::new("⋮⋮  Быстрые фразы").size(12.0).strong().color(TEXT))
+                    egui::Label::new(RichText::new("Быстрые фразы").size(12.0).strong().color(TEXT))
                         .sense(Sense::drag())
                 );
                 if drag.dragged() {
@@ -402,6 +438,12 @@ impl KrpApp {
                             ui.add_space(5.0);
                         }
                     });
+                    if has_megaphone {
+                        ui.horizontal(|ui| {
+                            ui.add(megaphone_icon);
+                            ui.label(RichText::new("МЕГАФОН: Ctrl+;").size(10.0).strong().color(accent));
+                        });
+                    }
                     ui.separator();
                     ui.label(RichText::new(format!("СЧЁТЧИК: {}", count))
                         .size(10.0).strong().color(accent));
@@ -459,6 +501,8 @@ impl KrpApp {
             (SPLASH_SECONDS - t) / 0.45
         } else { 1.0 };
         let accent = self.accent;
+        let splash_icon = self.img("app", Vec2::splat(64.0), Color32::WHITE)
+            .corner_radius(CornerRadius::same(14));
         let mut open = true;
         Window::new("splash")
             .open(&mut open)
@@ -473,7 +517,7 @@ impl KrpApp {
                     .stroke(Stroke::new(1.0, SEPARATOR)).shadow(soft_shadow())
                     .inner_margin(Margin::symmetric(46, 30)).show(ui, |ui| {
                         ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("●").size(34.0).color(accent));
+                            ui.add(splash_icon);
                             ui.add_space(6.0);
                             ui.label(RichText::new(APP_NAME).size(21.0).strong().color(TEXT));
                             ui.label(RichText::new(format!("v{} · к вашим услугам", APP_VERSION))
